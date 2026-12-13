@@ -1,0 +1,18 @@
+services:
+  kniha-jizd:
+    build: .
+    container_name: kniha-jizd
+    restart: unless-stopped
+    environment:
+      - TZ=Europe/Prague
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - ./data:/app/data
+      - ./Vstupy:/app/Vstupy
+      - ./Vystupy:/app/Vystupy
+    networks:
+      - webproxy
+
+networks:
+  webproxy:
+    external: true

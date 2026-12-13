@@ -14,12 +14,15 @@ OUTPUTS_DIR = Path(os.environ.get("OUTPUTS_DIR", PROJECT_ROOT / "Vystupy"))
 MONTHS_DIR = DATA_DIR / "months"
 RECEIPTS_DIR = DATA_DIR / "receipts"
 CSV_DIR = DATA_DIR / "csv"
+TIMELINE_DIR = DATA_DIR / "timeline"
 CONFIG_PATH = DATA_DIR / "config.json"
 RECEIPTS_INDEX_PATH = DATA_DIR / "receipts_index.json"
+TIMELINE_CACHE_PATH = DATA_DIR / "timeline_cache.json"
+GEOCODE_CACHE_PATH = DATA_DIR / "geocode_cache.json"
 
 
 def ensure_dirs() -> None:
-    for d in (DATA_DIR, MONTHS_DIR, RECEIPTS_DIR, CSV_DIR, INPUTS_DIR, OUTPUTS_DIR):
+    for d in (DATA_DIR, MONTHS_DIR, RECEIPTS_DIR, CSV_DIR, TIMELINE_DIR, INPUTS_DIR, OUTPUTS_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -38,6 +41,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "template_path": "Vstupy/Travel_book_2026_CZ_1.10.2026.xlsx",
         "output_path": "Vystupy/Travel_book_2026_CZ_7SK1179.xlsx",
         "gemini_api_key": "",
+        "home_lat": None,
+        "home_lon": None,
+        "work_lat": None,
+        "work_lon": None,
     },
     "business_routes": [
         {
@@ -49,6 +56,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "reason": "jednání PRE",
             "project": " 300000000066041",
             "append_commute": True,
+            "lat": 50.0686,
+            "lon": 14.4878,
+            "radius_m": 600,
         },
         {
             "id": "cez-praha",
@@ -59,6 +69,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "reason": "Jednání ČEZ",
             "project": "CZEMT2392",
             "append_commute": True,
+            "lat": 50.0445,
+            "lon": 14.4557,
+            "radius_m": 600,
         },
         {
             "id": "innogy-praha",
@@ -69,6 +82,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "reason": "jednání innogy",
             "project": "103299",
             "append_commute": True,
+            "lat": 50.0806,
+            "lon": 14.5091,
+            "radius_m": 600,
         },
         {
             "id": "sse-zilina-tam",
@@ -79,6 +95,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "reason": "jednání SSE",
             "project": "3*75554",
             "append_commute": False,
+            "lat": 49.2231,
+            "lon": 18.7394,
+            "radius_m": 10000,
         },
         {
             "id": "sse-zilina-misto",
@@ -89,6 +108,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "reason": "jednání SSE",
             "project": "3*75554",
             "append_commute": False,
+            "lat": 49.2231,
+            "lon": 18.7394,
+            "radius_m": 10000,
         },
         {
             "id": "sse-zilina-zpet",
@@ -99,6 +121,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "reason": "jednání SSE",
             "project": "3*75554",
             "append_commute": False,
+            "lat": 49.2231,
+            "lon": 18.7394,
+            "radius_m": 10000,
         },
         {
             "id": "brno-meeting",
@@ -109,6 +134,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "reason": "team meeting",
             "project": "Admin",
             "append_commute": False,
+            "lat": 49.1951,
+            "lon": 16.6068,
+            "radius_m": 12000,
         },
     ],
     "private_routes": [
@@ -120,6 +148,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_km": 65,
             "typical_km": 35,
             "is_default_commute": True,
+            "lat": None,
+            "lon": None,
+            "radius_m": 1000,
         },
         {
             "id": "praha",
@@ -129,6 +160,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_km": 105,
             "typical_km": 75,
             "is_default_commute": False,
+            "lat": None,
+            "lon": None,
+            "radius_m": 1000,
         },
         {
             "id": "jizerky",
@@ -138,6 +172,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_km": 265,
             "typical_km": 192,
             "is_default_commute": False,
+            "lat": 50.7495,
+            "lon": 15.2768,
+            "radius_m": 15000,
         },
         {
             "id": "jiretin",
@@ -147,6 +184,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_km": 310,
             "typical_km": 280,
             "is_default_commute": False,
+            "lat": 50.7495,
+            "lon": 15.2768,
+            "radius_m": 5000,
         },
         {
             "id": "spindl",
@@ -156,6 +196,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_km": 215,
             "typical_km": 190,
             "is_default_commute": False,
+            "lat": 50.7259,
+            "lon": 15.6095,
+            "radius_m": 8000,
         },
         {
             "id": "plzen",
@@ -165,6 +208,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_km": 250,
             "typical_km": 220,
             "is_default_commute": False,
+            "lat": 49.7384,
+            "lon": 13.3736,
+            "radius_m": 10000,
         },
         {
             "id": "klatovy",
@@ -174,6 +220,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_km": 165,
             "typical_km": 140,
             "is_default_commute": False,
+            "lat": 49.3955,
+            "lon": 13.2951,
+            "radius_m": 8000,
         },
         {
             "id": "zadov",
@@ -183,9 +232,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_km": 200,
             "typical_km": 180,
             "is_default_commute": False,
+            "lat": 49.0719,
+            "lon": 13.6331,
+            "radius_m": 8000,
         },
     ],
 }
+
+
+def _merge_route_gps_defaults(routes: list[dict[str, Any]], defaults_list: list[dict[str, Any]]) -> None:
+    def_by_id = {r["id"]: r for r in defaults_list if "id" in r}
+    for r in routes:
+        d = def_by_id.get(r.get("id"))
+        if d:
+            if r.get("lat") is None and d.get("lat") is not None:
+                r["lat"] = d["lat"]
+            if r.get("lon") is None and d.get("lon") is not None:
+                r["lon"] = d["lon"]
+            if r.get("radius_m") is None and d.get("radius_m") is not None:
+                r["radius_m"] = d["radius_m"]
 
 
 def _deep_merge_defaults(current: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
@@ -195,6 +260,10 @@ def _deep_merge_defaults(current: dict[str, Any], defaults: dict[str, Any]) -> d
             merged[k] = _deep_merge_defaults(v, merged[k])
         else:
             merged[k] = v
+    if isinstance(merged.get("business_routes"), list):
+        _merge_route_gps_defaults(merged["business_routes"], defaults.get("business_routes", []))
+    if isinstance(merged.get("private_routes"), list):
+        _merge_route_gps_defaults(merged["private_routes"], defaults.get("private_routes", []))
     return merged
 
 
@@ -253,6 +322,14 @@ def save_month(month_key: str, data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def delete_month(month_key: str) -> bool:
+    p = month_file_path(month_key)
+    if p.exists():
+        p.unlink()
+        return True
+    return False
+
+
 def list_saved_months() -> list[str]:
     ensure_dirs()
     return sorted(p.stem for p in MONTHS_DIR.glob("*.json"))
@@ -272,3 +349,35 @@ def save_receipts_index(index_data: dict[str, dict[str, Any]]) -> dict[str, dict
     with RECEIPTS_INDEX_PATH.open("w", encoding="utf-8") as f:
         json.dump(index_data, f, ensure_ascii=False, indent=2)
     return index_data
+
+
+def _load_json_dict(path: Path) -> dict[str, Any]:
+    ensure_dirs()
+    if not path.exists():
+        return {}
+    with path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data if isinstance(data, dict) else {}
+
+
+def _save_json_dict(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    ensure_dirs()
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return data
+
+
+def load_timeline_cache() -> dict[str, Any]:
+    return _load_json_dict(TIMELINE_CACHE_PATH)
+
+
+def save_timeline_cache(data: dict[str, Any]) -> dict[str, Any]:
+    return _save_json_dict(TIMELINE_CACHE_PATH, data)
+
+
+def load_geocode_cache() -> dict[str, Any]:
+    return _load_json_dict(GEOCODE_CACHE_PATH)
+
+
+def save_geocode_cache(data: dict[str, Any]) -> dict[str, Any]:
+    return _save_json_dict(GEOCODE_CACHE_PATH, data)

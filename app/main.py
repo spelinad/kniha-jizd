@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import Body, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -28,11 +30,13 @@ from .receipt_service import (
     sync_receipts_index_with_inputs,
     test_gemini_api_key,
 )
-from .routing_service import calculate_route_distance
+from .routing_service import calculate_route_distance, geocode_place
 from .storage import (
     CSV_DIR,
     INPUTS_DIR,
     RECEIPTS_DIR,
+    TIMELINE_DIR,
+    delete_month,
     ensure_dirs,
     get_gemini_api_key,
     list_saved_months,
@@ -42,6 +46,12 @@ from .storage import (
     save_config,
     save_month,
     save_receipts_index,
+)
+from .timeline_service import (
+    get_timeline_day_map_data,
+    get_timeline_overview,
+    load_or_refresh_timeline,
+    parse_timeline_json_bytes,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -67,6 +77,7 @@ def _get_or_build_month(month_key: str, force_reestimate: bool = False, reset_al
     config = load_config()
     all_trips, _ = load_all_csv_trips()
     daily_csv = aggregate_trips_by_day(all_trips)
+    timeline_data = load_or_refresh_timeline()
 
     existing = load_month(month_key) or {
         "month": month_key,
@@ -94,6 +105,7 @@ def _get_or_build_month(month_key: str, force_reestimate: bool = False, reset_al
         existing_days=existing_days,
         config=config,
         force_reestimate=force_reestimate,
+        timeline_data=timeline_data,
     )
     existing["month"] = month_key
     existing["days"] = days
@@ -164,6 +176,22 @@ def api_init() -> dict[str, Any]:
     saved_months = list_saved_months()
     input_receipts = list_input_receipt_files()
     receipt_index = sync_receipts_index_with_inputs()
+    timeline_data = load_or_refresh_timeline()
+    timeline_info = get_timeline_overview(timeline_data)
+
+    # Sync detected HOME/WORK coords into profile if not yet configured
+    prof = config.get("profile", {})
+    changed_cfg = False
+    if prof.get("home_lat") is None and timeline_data.get("home"):
+        prof["home_lat"] = timeline_data["home"]["lat"]
+        prof["home_lon"] = timeline_data["home"]["lon"]
+        changed_cfg = True
+    if prof.get("work_lat") is None and timeline_data.get("work"):
+        prof["work_lat"] = timeline_data["work"]["lat"]
+        prof["work_lon"] = timeline_data["work"]["lon"]
+        changed_cfg = True
+    if changed_cfg:
+        save_config(config)
 
     default_month = "2026-09"
     if default_month not in csv_months:
@@ -181,6 +209,7 @@ def api_init() -> dict[str, Any]:
         "saved_months": saved_months,
         "input_receipt_files": input_receipts,
         "receipt_files": _sorted_receipt_files(receipt_index),
+        "timeline_info": timeline_info,
         "default_month": default_month,
     }
 
@@ -218,6 +247,46 @@ def api_reestimate_month(month_key: str, reset_all: bool = False) -> dict[str, A
     return {"month_data": month_data, "summary": summary}
 
 
+@app.delete("/api/month/{month_key}")
+def api_clear_month(month_key: str, reset_receipts: bool = True) -> dict[str, Any]:
+    _parse_month_key(month_key)
+    delete_month(month_key)
+    receipt_index = sync_receipts_index_with_inputs()
+    reset_receipts_count = 0
+    if reset_receipts:
+        for entry in receipt_index.values():
+            if (entry.get("assigned_month") or "").strip() != month_key:
+                continue
+            if (
+                entry.get("status") != "unprocessed"
+                or entry.get("fuel_items")
+                or entry.get("other_items")
+                or entry.get("error_message")
+            ):
+                entry["status"] = "unprocessed"
+                entry["merchant"] = ""
+                entry["currency"] = "CZK"
+                entry["exchange_rate"] = 1.0
+                entry["fuel_items"] = []
+                entry["other_items"] = []
+                entry["error_message"] = ""
+                entry["model_used"] = ""
+                entry["updated_at"] = ""
+                reset_receipts_count += 1
+        save_receipts_index(receipt_index)
+
+    config = load_config()
+    month_data = _get_or_build_month(month_key, force_reestimate=True)
+    summary = compute_month_summary(month_data, config)
+    return {
+        "month_data": month_data,
+        "summary": summary,
+        "receipt_files": _sorted_receipt_files(receipt_index),
+        "saved_months": list_saved_months(),
+        "reset_receipts_count": reset_receipts_count,
+    }
+
+
 class BusinessTripInput(BaseModel):
     date: str
     destination: str
@@ -253,12 +322,14 @@ def api_add_business_trip(month_key: str, body: BusinessTripInput) -> dict[str, 
 
     all_trips, _ = load_all_csv_trips()
     daily_csv = aggregate_trips_by_day(all_trips)
+    timeline_data = load_or_refresh_timeline()
     month_data["days"] = reconcile_month_days(
         year=year,
         month=month,
         daily_csv=daily_csv,
         existing_days=month_data["days"],
         config=config,
+        timeline_data=timeline_data,
     )
     save_month(month_key, month_data)
     summary = compute_month_summary(month_data, config)
@@ -280,11 +351,13 @@ def api_clear_business_trip(month_key: str, day_num: int) -> dict[str, Any]:
             d["reason"] = ""
             d["project"] = ""
             d["append_commute"] = False
+            d["ignore_timeline_biz"] = True
             d["locked"] = False
             break
 
     all_trips, _ = load_all_csv_trips()
     daily_csv = aggregate_trips_by_day(all_trips)
+    timeline_data = load_or_refresh_timeline()
     month_data["days"] = reconcile_month_days(
         year=year,
         month=month,
@@ -292,10 +365,69 @@ def api_clear_business_trip(month_key: str, day_num: int) -> dict[str, Any]:
         existing_days=month_data["days"],
         config=config,
         force_reestimate=False,
+        timeline_data=timeline_data,
     )
     save_month(month_key, month_data)
     summary = compute_month_summary(month_data, config)
     return {"month_data": month_data, "summary": summary}
+
+
+@app.post("/api/upload-timeline")
+async def api_upload_timeline(file: UploadFile = File(...), active_month: str = "2026-11") -> dict[str, Any]:
+    if not file.filename or not file.filename.lower().endswith(".json"):
+        raise HTTPException(status_code=400, detail="Nahrajte prosím soubor .json exportovaný z Google Maps Timeline.")
+    ensure_dirs()
+    safe_name = Path(file.filename).name
+    content = await file.read()
+    try:
+        parse_timeline_json_bytes(content, safe_name)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Neplatný soubor Google Timeline JSON: {exc}") from exc
+
+    (TIMELINE_DIR / safe_name).write_bytes(content)
+    timeline_data = load_or_refresh_timeline(force=True)
+    timeline_info = get_timeline_overview(timeline_data)
+    month_data = _get_or_build_month(active_month)
+    config = load_config()
+    summary = compute_month_summary(month_data, config)
+    return {
+        "timeline_info": timeline_info,
+        "month_data": month_data,
+        "summary": summary,
+    }
+
+
+@app.get("/api/timeline/day/{date_str}")
+def api_get_timeline_day_map(date_str: str) -> dict[str, Any]:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+        raise HTTPException(status_code=400, detail="Neplatné datum (očekáváno YYYY-MM-DD).")
+    all_trips, _ = load_all_csv_trips()
+    daily_csv = aggregate_trips_by_day(all_trips)
+    csv_info = daily_csv.get(date_str) or {}
+    timeline_data = load_or_refresh_timeline()
+    config = load_config()
+    return get_timeline_day_map_data(
+        date_str=date_str,
+        csv_trips=csv_info.get("trips") or [],
+        csv_km=int(csv_info.get("total_odo_km") or 0),
+        timeline_data=timeline_data,
+        config=config,
+    )
+
+
+class GeocodePlaceRequest(BaseModel):
+    query: str
+
+
+@app.post("/api/geocode-place")
+async def api_geocode_place(req: GeocodePlaceRequest) -> dict[str, Any]:
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            return await geocode_place(client, req.query)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/upload-csv")

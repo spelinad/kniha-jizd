@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Kniha jízd 2026 — Příprava výkazu</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -19,9 +20,14 @@
     </div>
 
     <div class="topbar-actions">
+      <span id="timeline-status-pill" class="badge badge-neutral hidden"></span>
       <label class="btn btn-secondary file-btn" title="Nahrát export ze Škoda aplikace (tripStatistics_*.csv)">
         📥 Nahrát Škoda CSV
         <input type="file" id="csv-upload-input" accept=".csv" hidden />
+      </label>
+      <label class="btn btn-secondary file-btn" title="Nahrát export Google Maps Timeline (Časová osa.json)">
+        📍 Nahrát Timeline JSON
+        <input type="file" id="timeline-upload-input" accept=".json" hidden />
       </label>
       <button type="button" class="btn btn-secondary" id="btn-open-settings">⚙️ Nastavení &amp; Katalogy</button>
       <button type="button" class="btn btn-primary" id="btn-export-excel">📊 Exportovat Excel</button>
@@ -167,6 +173,7 @@
             <button type="button" class="seg-btn" data-filter="attention">🟡🔴 K doplnění (<span id="cnt-attention">0</span>)</button>
           </div>
           <button type="button" class="btn btn-secondary" id="btn-reestimate" title="Přepočítá odhady u neuzamčených dnů podle Škoda CSV">✨ Přepočítat odhady</button>
+          <button type="button" class="btn btn-danger-outline" id="btn-clear-month" title="Vymazat všechna uložená data aktuálního měsíce">🗑️ Vymazat měsíc</button>
         </div>
       </div>
 
@@ -175,7 +182,7 @@
           <thead>
             <tr>
               <th style="width: 105px;">Datum</th>
-              <th style="width: 165px;">Škoda CSV</th>
+              <th style="width: 210px;">Škoda CSV / Timeline</th>
               <th>Cíl cesty (Sloupec B)</th>
               <th style="width: 78px;">Město</th>
               <th style="width: 78px;">Ostatní</th>
@@ -531,6 +538,63 @@
     </div>
   </div>
 
+  <!-- Timeline Day Map Modal -->
+  <div id="timeline-map-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="timeline-map-modal"></div>
+    <div class="modal-panel modal-xl">
+      <div class="modal-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2 id="map-modal-title">Mapa dne</h2>
+          <span id="map-modal-csv-badge" class="badge badge-neutral"></span>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal="timeline-map-modal">✕</button>
+      </div>
+
+      <div class="map-modal-split">
+        <div id="timeline-map-canvas" class="map-canvas"></div>
+        <div id="timeline-map-sidebar" class="map-sidebar"></div>
+      </div>
+
+      <div class="modal-footer" style="justify-content: space-between;">
+        <span class="muted small" id="map-modal-route-summary"></span>
+        <div style="display:flex;gap:10px;">
+          <button type="button" class="btn btn-secondary" data-close-modal="timeline-map-modal">Zavřít</button>
+          <button type="button" class="btn btn-primary" id="btn-map-confirm-day">✓ Potvrdit den jako OK</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Clear Month Confirmation Modal -->
+  <div id="clear-month-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="clear-month-modal"></div>
+    <div class="modal-panel modal-sm">
+      <div class="modal-header">
+        <h2>🗑️ Vymazat data měsíce <span id="clear-month-name"></span></h2>
+        <button type="button" class="icon-btn" data-close-modal="clear-month-modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="alert alert-warning" style="margin-bottom: 12px;">
+          <span>Tato akce vymaže všechna uložená data pro vybraný měsíc a nelze ji vrátit zpět.</span>
+        </div>
+        <ul class="clear-month-list">
+          <li>Všechny zadané <strong>služební cesty</strong>, ruční úpravy a potvrzení dnů (OK)</li>
+          <li>Všechny záznamy <strong>tankování PHM a ostatních výdajů</strong> v tomto měsíci</li>
+          <li>U dnů ze Škoda CSV / Timeline se obnoví čisté výchozí odhady (ostatní měsíce ani soubory ve složce <code>Vstupy</code> zůstanou zachovány)</li>
+        </ul>
+        <label class="checkbox-inline" style="margin-top: 14px;">
+          <input type="checkbox" id="clear-month-reset-receipts" checked />
+          Vrátit účtenky přiřazené k tomuto měsíci zpět na stav „Nezpracováno“
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-close-modal="clear-month-modal">Zrušit</button>
+        <button type="button" class="btn btn-danger" id="btn-confirm-clear-month">🗑️ Ano, vymazat měsíc</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

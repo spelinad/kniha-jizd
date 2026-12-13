@@ -13,12 +13,16 @@ const state = {
   receiptFilter: "all",
   extractingFiles: new Set(),
   editorDraft: null,
+  timelineInfo: null,
   activeMonth: "2026-09",
   monthData: null,
   summary: null,
   dayFilter: "all",
   bizMode: "catalog",
   saveTimer: null,
+  leafletMap: null,
+  leafletLayerGroup: null,
+  mapDayObj: null,
 };
 
 function fmtNum(val, decimals = 2) {
@@ -60,9 +64,11 @@ async function initApp() {
     state.savedMonths = init.saved_months || [];
     state.inputReceiptFiles = init.input_receipt_files || [];
     state.receiptFiles = init.receipt_files || [];
+    state.timelineInfo = init.timeline_info || null;
     state.activeMonth = init.default_month || "2026-09";
 
     renderVehicleHeader();
+    renderTimelineBadge();
     renderMonthBar();
     renderBusinessTemplates();
     renderGeminiWarning();
@@ -77,6 +83,23 @@ function renderVehicleHeader() {
   const p = state.config?.profile || {};
   document.getElementById("vehicle-badge").textContent =
     `RZ ${p.license_plate || "—"} · ${p.driver_name || ""} (${p.staff_number || ""}) · ${p.fuel_type || "nafta"}`;
+}
+
+function renderTimelineBadge() {
+  const el = document.getElementById("timeline-status-pill");
+  const tl = state.timelineInfo;
+  if (!tl || !tl.loaded) {
+    el.classList.add("hidden");
+    return;
+  }
+  const fmtD = (s) => {
+    if (!s || s.length < 10) return s || "";
+    const [y, m, d] = s.split("-");
+    return `${Number(d)}.${Number(m)}.`;
+  };
+  el.className = "badge badge-blue";
+  el.textContent = `📍 Timeline: ${fmtD(tl.date_from)}–${fmtD(tl.date_to)} (${tl.days_count} dnů)`;
+  el.title = `Načtené soubory: ${(tl.files || []).join(", ")}`;
 }
 
 function renderGeminiWarning() {
@@ -231,18 +254,50 @@ function renderDaysTable() {
     tdDate.innerHTML = `<strong>${dd}.${mm}.</strong> <span class="muted">${d.weekday_label}</span>`;
     tr.appendChild(tdDate);
 
-    // CSV cell
+    // CSV + Timeline cell
     const tdCsv = document.createElement("td");
     tdCsv.className = "csv-cell";
+    const tl = d.timeline_info;
+    const tipLines = [];
     if (d.csv_km > 0) {
-      const tripDetail = d.csv_trips
-        .map((t) => `${t.end_time} (${t.start_km}→${t.end_km}, ${t.mileage_km} km)`)
-        .join("\n");
-      tdCsv.title = tripDetail;
-      tdCsv.innerHTML = `<strong>${d.csv_trips.length} jízd · ${d.csv_km} km</strong><div class="csv-odo">${d.csv_start_odo} → ${d.csv_end_odo} km</div>`;
-    } else {
-      tdCsv.innerHTML = '<span class="muted">—</span>';
+      d.csv_trips.forEach((t) => tipLines.push(`Škoda: ${t.end_time} (${t.start_km}→${t.end_km}, ${t.mileage_km} km)`));
     }
+    if (tl?.matched_car_trips?.length) {
+      tl.matched_car_trips.forEach((m) =>
+        tipLines.push(`Timeline auto: ${m.start_hhmm}–${m.end_hhmm} (${m.distance_km} km) ${m.start.label} → ${m.end.label}`)
+      );
+    }
+    if (tl?.ignored_segments?.length) {
+      tl.ignored_segments.forEach((ig) =>
+        tipLines.push(`Odfiltrováno: ${ig.time} ${ig.mode} (${ig.distance_km} km)`)
+      );
+    }
+    if (tl?.phone_stationary) {
+      tipLines.push(`Timeline: ${tl.stationary_label} (auto pravděpodobně řídil někdo jiný nebo zůstal telefon doma)`);
+    }
+    if (tipLines.length) tdCsv.title = tipLines.join("\n");
+
+    let csvHtml = d.csv_km > 0
+      ? `<strong>${d.csv_trips.length} jízd · ${d.csv_km} km</strong><div class="csv-odo">${d.csv_start_odo} → ${d.csv_end_odo} km</div>`
+      : '<span class="muted">—</span>';
+
+    if (tl?.route_summary) {
+      csvHtml += `<div class="tl-route"><button type="button" class="tl-route-btn" data-open-map="${d.date}" title="Zobrazit trasu na mapě">📍 ${escapeHtml(tl.route_summary)}</button></div>`;
+    }
+    if (tl?.ignored_segments?.length) {
+      const modes = [...new Set(tl.ignored_segments.map((x) => x.mode))].join(", ");
+      csvHtml += `<div class="tl-ignored">Mimo vůz: ${escapeHtml(modes)}</div>`;
+    }
+    if (tl?.phone_stationary) {
+      csvHtml += `<div class="tl-stationary">${tl.stationary_at_home ? "🏠" : "📱"} ${escapeHtml(tl.stationary_label)}</div>`;
+    }
+    if (tl?.has_data) {
+      csvHtml += `<div><button type="button" class="tl-map-btn" data-open-map="${d.date}">🗺️ Mapa</button></div>`;
+    }
+    tdCsv.innerHTML = csvHtml;
+    tdCsv.querySelectorAll("[data-open-map]").forEach((btn) => {
+      btn.addEventListener("click", () => openDayMapModal(d));
+    });
     tr.appendChild(tdCsv);
 
     // Destination cell + quick suggestion chips
@@ -1228,6 +1283,178 @@ async function saveManualReceiptEditor() {
   }
 }
 
+const STOP_COLORS = {
+  home: "#16a34a",
+  home_village: "#16a34a",
+  work: "#2563eb",
+  prague: "#2563eb",
+  business: "#9333ea",
+  private_catalog: "#ea580c",
+  other: "#ea580c",
+};
+
+async function openDayMapModal(dayObj) {
+  if (typeof L === "undefined") {
+    showToast("Knihovna mapy (Leaflet) se nepodařila načíst.", "error");
+    return;
+  }
+
+  state.mapDayObj = dayObj;
+  const modal = document.getElementById("timeline-map-modal");
+  const titleEl = document.getElementById("map-modal-title");
+  const badgeEl = document.getElementById("map-modal-csv-badge");
+  const summaryEl = document.getElementById("map-modal-route-summary");
+  const sidebarEl = document.getElementById("timeline-map-sidebar");
+  const confirmBtn = document.getElementById("btn-map-confirm-day");
+
+  const [, mm, dd] = dayObj.date.split("-");
+  const yyyy = dayObj.date.slice(0, 4);
+  titleEl.textContent = `Mapa dne ${dd}.${mm}.${yyyy} (${dayObj.weekday_label || ""})`;
+
+  const csvKm = Number(dayObj.csv_km || 0);
+  badgeEl.className = `badge ${csvKm > 0 ? "badge-info" : "badge-neutral"}`;
+  badgeEl.textContent = csvKm > 0
+    ? `Škoda CSV: ${(dayObj.csv_trips || []).length} jízd · ${csvKm} km`
+    : "Bez jízdy ve Škoda CSV";
+
+  confirmBtn.disabled = dayObj.status === "ok";
+  confirmBtn.textContent = dayObj.status === "ok" ? "✓ Den již potvrzen (OK)" : "✓ Potvrdit den jako OK";
+
+  summaryEl.textContent = "";
+  sidebarEl.innerHTML = '<div class="muted">Načítám GPS trasu z Google Timeline...</div>';
+  modal.classList.remove("hidden");
+
+  if (!state.leafletMap) {
+    state.leafletMap = L.map("timeline-map-canvas", { zoomControl: true }).setView([50.087, 14.42], 11);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap",
+    }).addTo(state.leafletMap);
+    state.leafletLayerGroup = L.layerGroup().addTo(state.leafletMap);
+  }
+  state.leafletLayerGroup.clearLayers();
+  setTimeout(() => state.leafletMap?.invalidateSize(), 60);
+
+  let data;
+  try {
+    data = await apiJson(`/api/timeline/day/${encodeURIComponent(dayObj.date)}`);
+  } catch (err) {
+    sidebarEl.innerHTML = `<div class="alert alert-warning">${escapeHtml(err.message)}</div>`;
+    return;
+  }
+
+  summaryEl.textContent = data.route_summary ? `Trasa vozem: ${data.route_summary}` : "Bez přiřazené trasy vozem";
+
+  const allLatLngs = [];
+  const segLayers = [];
+  const stopLayers = [];
+
+  for (const seg of data.segments || []) {
+    let poly = null;
+    if ((seg.points || []).length >= 2) {
+      const style = seg.is_car_matched
+        ? { color: "#2563eb", weight: 5, opacity: 0.9 }
+        : {
+            color: seg.mode === "IN_PASSENGER_VEHICLE" ? "#d97706" : "#64748b",
+            weight: 3,
+            opacity: 0.8,
+            dashArray: "6, 8",
+          };
+      poly = L.polyline(seg.points, style).addTo(state.leafletLayerGroup);
+      poly.bindPopup(
+        `<strong>${escapeHtml(seg.start_hhmm)}–${escapeHtml(seg.end_hhmm)} · ${escapeHtml(seg.mode_label)} (${seg.distance_km} km)</strong><br>` +
+        `${escapeHtml(seg.start_label)} → ${escapeHtml(seg.end_label)}`
+      );
+      seg.points.forEach((pt) => allLatLngs.push(pt));
+    }
+    segLayers.push({ seg, poly });
+  }
+
+  for (const st of data.stops || []) {
+    const color = STOP_COLORS[st.kind] || "#ea580c";
+    const marker = L.circleMarker([st.lat, st.lon], {
+      radius: 7,
+      color: "#ffffff",
+      weight: 2,
+      fillColor: color,
+      fillOpacity: 0.95,
+    }).addTo(state.leafletLayerGroup);
+    const timeLine = st.time_range ? `<br><span class="muted">${escapeHtml(st.time_range)}</span>` : "";
+    marker.bindPopup(`<strong>${escapeHtml(st.label)}</strong>${timeLine}`);
+    marker.bindTooltip(st.label, { direction: "top", offset: [0, -6] });
+    allLatLngs.push([st.lat, st.lon]);
+    stopLayers.push({ st, marker, color });
+  }
+
+  if (allLatLngs.length > 0) {
+    state.leafletMap.fitBounds(L.latLngBounds(allLatLngs), { padding: [30, 30], maxZoom: 14 });
+  } else {
+    state.leafletMap.setView([50.087, 14.42], 11);
+  }
+  setTimeout(() => state.leafletMap?.invalidateSize(), 80);
+
+  // Build interactive right sidebar
+  sidebarEl.innerHTML = `
+    <div class="map-legend">
+      <div class="map-legend-row"><span class="map-legend-line matched"></span><span><strong>Auto (Škoda CSV)</strong></span></div>
+      <div class="map-legend-row"><span class="map-legend-line filtered"></span><span>Odfiltrováno (MHD, vlak, jiné auto)</span></div>
+    </div>
+    <div>
+      <div class="map-section-title">Segmenty (${segLayers.length})</div>
+      <div class="map-list" id="map-seg-list"></div>
+    </div>
+    <div>
+      <div class="map-section-title">Zastávky (${stopLayers.length})</div>
+      <div class="map-list" id="map-stop-list"></div>
+    </div>
+  `;
+
+  const segListEl = sidebarEl.querySelector("#map-seg-list");
+  if (segLayers.length === 0) {
+    segListEl.innerHTML = '<div class="muted small">Žádné segmenty pohybu pro tento den.</div>';
+  } else {
+    for (const { seg, poly } of segLayers) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `map-seg-item ${seg.is_car_matched ? "is-matched" : "is-filtered"}`;
+      btn.innerHTML = `
+        <div class="map-seg-head">
+          <span>${escapeHtml(seg.start_hhmm)}–${escapeHtml(seg.end_hhmm)} · ${escapeHtml(seg.mode_label)}</span>
+          <span>${seg.distance_km} km</span>
+        </div>
+        <div class="map-seg-route">${escapeHtml(seg.start_label)} → ${escapeHtml(seg.end_label)}</div>
+      `;
+      if (poly) {
+        btn.addEventListener("click", () => {
+          state.leafletMap.fitBounds(poly.getBounds(), { padding: [40, 40], maxZoom: 15 });
+          poly.openPopup();
+        });
+      }
+      segListEl.appendChild(btn);
+    }
+  }
+
+  const stopListEl = sidebarEl.querySelector("#map-stop-list");
+  if (stopLayers.length === 0) {
+    stopListEl.innerHTML = '<div class="muted small">Žádné rozpoznané zastávky.</div>';
+  } else {
+    for (const { st, marker, color } of stopLayers) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "map-stop-item";
+      btn.innerHTML = `
+        <div><span class="map-stop-badge" style="background:${color};"></span><strong>${escapeHtml(st.label)}</strong></div>
+        ${st.time_range ? `<div class="muted small" style="margin-left:16px;">${escapeHtml(st.time_range)}</div>` : ""}
+      `;
+      btn.addEventListener("click", () => {
+        state.leafletMap.setView([st.lat, st.lon], 14);
+        marker.openPopup();
+      });
+      stopListEl.appendChild(btn);
+    }
+  }
+}
+
 function openSettingsModal() {
   const p = state.config.profile;
   document.getElementById("cfg-license-plate").value = p.license_plate || "";
@@ -1251,6 +1478,36 @@ function openSettingsModal() {
 }
 
 function renderCatalogLists() {
+  const attachGpsHandlers = (div, r, queryFallback) => {
+    const geoBtn = div.querySelector("[data-geo-lookup]");
+    if (geoBtn) {
+      geoBtn.addEventListener("click", async () => {
+        const q = (r.destination || r.name || queryFallback || "").replace(/^soukr\.\s*/i, "").trim();
+        if (!q) {
+          showToast("Zadejte nejprve název nebo cíl pro vyhledání GPS.", "error");
+          return;
+        }
+        geoBtn.disabled = true;
+        try {
+          const res = await apiJson("/api/geocode-place", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query: q }),
+          });
+          r.lat = +res.lat.toFixed(4);
+          r.lon = +res.lon.toFixed(4);
+          div.querySelector('[data-k="lat"]').value = r.lat;
+          div.querySelector('[data-k="lon"]').value = r.lon;
+          showToast(`GPS nalezeno: ${res.display_name}`, "success");
+        } catch (err) {
+          showToast(err.message, "error");
+        } finally {
+          geoBtn.disabled = false;
+        }
+      });
+    }
+  };
+
   // Business routes
   const bizWrap = document.getElementById("biz-catalog-list");
   bizWrap.innerHTML = "";
@@ -1264,6 +1521,8 @@ function renderCatalogLists() {
       <div class="field"><label>Ostatní km</label><input type="number" value="${r.km_other || 0}" data-k="km_other" /></div>
       <div class="field"><label>Důvod (G)</label><input type="text" value="${escapeAttr(r.reason)}" data-k="reason" /></div>
       <div class="field"><label>Projekt (H)</label><input type="text" value="${escapeAttr(r.project)}" data-k="project" /></div>
+      <div class="field"><label>GPS Lat (pro Timeline)</label><input type="number" step="0.0001" value="${r.lat ?? ""}" data-k="lat" placeholder="50.0686" /></div>
+      <div class="field"><label>GPS Lon / Okruh m</label><div style="display:flex;gap:4px;"><input type="number" step="0.0001" value="${r.lon ?? ""}" data-k="lon" placeholder="14.4878" /><input type="number" value="${r.radius_m ?? 600}" data-k="radius_m" style="width:72px;" title="Okruh v metrech" /><button type="button" class="btn btn-sm btn-secondary" data-geo-lookup="1" title="Najít GPS podle cíle">📍</button></div></div>
       <div class="field field-check"><label class="checkbox-inline"><input type="checkbox" ${r.append_commute ? "checked" : ""} data-k="append_commute" /> + soukr. Středokluky</label></div>
       <div class="field"><button type="button" class="btn btn-sm btn-secondary" data-del-biz="${idx}">🗑️ Smazat</button></div>
     `;
@@ -1271,10 +1530,11 @@ function renderCatalogLists() {
       inp.addEventListener("change", () => {
         const k = inp.dataset.k;
         if (inp.type === "checkbox") r[k] = inp.checked;
-        else if (inp.type === "number") r[k] = Number(inp.value || 0);
+        else if (inp.type === "number") r[k] = inp.value === "" ? null : Number(inp.value);
         else r[k] = inp.value;
       });
     });
+    attachGpsHandlers(div, r);
     div.querySelector(`[data-del-biz="${idx}"]`).addEventListener("click", () => {
       state.config.business_routes.splice(idx, 1);
       renderCatalogLists();
@@ -1294,6 +1554,8 @@ function renderCatalogLists() {
       <div class="field"><label>Min km</label><input type="number" value="${r.min_km || 0}" data-k="min_km" /></div>
       <div class="field"><label>Max km</label><input type="number" value="${r.max_km || 0}" data-k="max_km" /></div>
       <div class="field"><label>Typických km</label><input type="number" value="${r.typical_km || 0}" data-k="typical_km" /></div>
+      <div class="field"><label>GPS Lat (pro Timeline)</label><input type="number" step="0.0001" value="${r.lat ?? ""}" data-k="lat" placeholder="volitelné" /></div>
+      <div class="field"><label>GPS Lon / Okruh m</label><div style="display:flex;gap:4px;"><input type="number" step="0.0001" value="${r.lon ?? ""}" data-k="lon" placeholder="volitelné" /><input type="number" value="${r.radius_m ?? 5000}" data-k="radius_m" style="width:72px;" title="Okruh v metrech" /><button type="button" class="btn btn-sm btn-secondary" data-geo-lookup="1" title="Najít GPS podle cíle">📍</button></div></div>
       <div class="field field-check"><label class="checkbox-inline"><input type="checkbox" ${r.is_default_commute ? "checked" : ""} data-k="is_default_commute" /> Denní dojíždění</label></div>
       <div class="field"><button type="button" class="btn btn-sm btn-secondary" data-del-priv="${idx}">🗑️ Smazat</button></div>
     `;
@@ -1301,10 +1563,11 @@ function renderCatalogLists() {
       inp.addEventListener("change", () => {
         const k = inp.dataset.k;
         if (inp.type === "checkbox") r[k] = inp.checked;
-        else if (inp.type === "number") r[k] = Number(inp.value || 0);
+        else if (inp.type === "number") r[k] = inp.value === "" ? null : Number(inp.value);
         else r[k] = inp.value;
       });
     });
+    attachGpsHandlers(div, r);
     div.querySelector(`[data-del-priv="${idx}"]`).addEventListener("click", () => {
       state.config.private_routes.splice(idx, 1);
       renderCatalogLists();
@@ -1501,6 +1764,40 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // Clear current month confirmation modal & execution
+  document.getElementById("btn-clear-month").addEventListener("click", () => {
+    const [yyyy, mm] = state.activeMonth.split("-");
+    const monthLabel = MONTH_NAMES_CS[Number(mm) - 1] || mm;
+    document.getElementById("clear-month-name").textContent = `${monthLabel} ${yyyy} (${state.activeMonth})`;
+    document.getElementById("clear-month-reset-receipts").checked = true;
+    document.getElementById("clear-month-modal").classList.remove("hidden");
+  });
+
+  document.getElementById("btn-confirm-clear-month").addEventListener("click", async () => {
+    const btn = document.getElementById("btn-confirm-clear-month");
+    const resetReceipts = document.getElementById("clear-month-reset-receipts").checked;
+    btn.disabled = true;
+    try {
+      const res = await apiJson(
+        `/api/month/${encodeURIComponent(state.activeMonth)}?reset_receipts=${resetReceipts}`,
+        { method: "DELETE" }
+      );
+      state.monthData = res.month_data;
+      state.summary = res.summary;
+      state.receiptFiles = res.receipt_files || state.receiptFiles;
+      state.savedMonths = res.saved_months || state.savedMonths;
+      document.getElementById("clear-month-modal").classList.add("hidden");
+      renderMonthBar();
+      renderAllMonthUI();
+      const extra = res.reset_receipts_count > 0 ? ` (vráceno účtenek: ${res.reset_receipts_count})` : "";
+      showToast(`Data měsíce ${state.activeMonth} byla vymazána${extra}.`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   // CSV upload
   document.getElementById("csv-upload-input").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
@@ -1518,6 +1815,31 @@ document.addEventListener("DOMContentLoaded", () => {
       renderMonthBar();
       renderAllMonthUI();
       showToast(`Škoda CSV (${file.name}) nahráno a spárováno.`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      e.target.value = "";
+    }
+  });
+
+  // Google Timeline JSON upload
+  document.getElementById("timeline-upload-input").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    showToast(`Zpracovávám Google Timeline (${file.name})...`);
+    try {
+      const res = await apiJson(`/api/upload-timeline?active_month=${state.activeMonth}`, {
+        method: "POST",
+        body: fd,
+      });
+      state.timelineInfo = res.timeline_info;
+      state.monthData = res.month_data;
+      state.summary = res.summary;
+      renderTimelineBadge();
+      renderAllMonthUI();
+      showToast(`Google Timeline (${file.name}) nahráno a spárováno.`, "success");
     } catch (err) {
       showToast(err.message, "error");
     } finally {
@@ -1658,6 +1980,16 @@ document.addEventListener("DOMContentLoaded", () => {
     el.addEventListener("click", () => {
       document.getElementById(el.dataset.closeModal).classList.add("hidden");
     });
+  });
+
+  document.getElementById("btn-map-confirm-day").addEventListener("click", async () => {
+    const d = state.mapDayObj;
+    if (!d) return;
+    d.status = "ok";
+    d.locked = true;
+    await persistMonth();
+    document.getElementById("timeline-map-modal").classList.add("hidden");
+    showToast(`Den ${d.date} potvrzen jako OK.`, "success");
   });
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {

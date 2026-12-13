@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .storage import CSV_DIR, INPUTS_DIR
+from .timeline_service import summarize_timeline_for_day
 
 CZECH_WEEKDAYS = ["Po", "Út", "St", "Čt", "Pá", "So", "Ne"]
 
@@ -264,8 +265,9 @@ def reconcile_month_days(
     existing_days: list[dict[str, Any]] | None,
     config: dict[str, Any],
     force_reestimate: bool = False,
+    timeline_data: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build or refresh the 1..N day rows for YYYY-MM combining CSV odometer data & user entries."""
+    """Build or refresh the 1..N day rows for YYYY-MM combining CSV odometer data, Timeline & user entries."""
     num_days = calendar.monthrange(year, month)[1]
     existing_by_date: dict[str, dict[str, Any]] = {
         d["date"]: d for d in (existing_days or []) if "date" in d
@@ -283,6 +285,7 @@ def reconcile_month_days(
         csv_start_odo = csv_info["start_odo"] if csv_info else None
         csv_end_odo = csv_info["end_odo"] if csv_info else None
         gap_km = int(csv_info["gap_km"]) if csv_info else 0
+        tl_info = summarize_timeline_for_day(date_str, csv_trips, csv_km, timeline_data, config)
 
         prev = existing_by_date.get(date_str)
         has_biz = bool(
@@ -305,7 +308,10 @@ def reconcile_month_days(
                 km_private = max(0, csv_km - biz_total) if csv_km > 0 else 0
                 destination = _format_business_destination(base_biz_dest, km_private, append_commute)
 
-            status = "warning" if (csv_km > 0 and biz_total > csv_km) else "business"
+            if prev.get("status") == "review" and not prev.get("locked"):
+                status = "warning" if (csv_km > 0 and biz_total > csv_km) else "review"
+            else:
+                status = "warning" if (csv_km > 0 and biz_total > csv_km) else "business"
             _, suggestions = _build_suggestions(csv_km or biz_total, config, include_business=True)
             rows.append(
                 {
@@ -319,6 +325,7 @@ def reconcile_month_days(
                     "csv_end_odo": csv_end_odo,
                     "odo_gap_km": gap_km,
                     "csv_trips": csv_trips,
+                    "timeline_info": tl_info,
                     "destination": destination,
                     "biz_destination": base_biz_dest,
                     "append_commute": append_commute,
@@ -337,7 +344,6 @@ def reconcile_month_days(
         if prev is not None and prev.get("locked") and not force_reestimate:
             # User explicitly edited/confirmed this private or empty day
             _, suggestions = _build_suggestions(csv_km, config, include_business=True)
-            # If CSV data arrived after locking and csv_km differs from 0 while prev was empty:
             km_priv = int(prev.get("km_private", 0) or 0)
             if csv_km > 0 and km_priv == 0 and not prev.get("destination"):
                 dest, st, suggestions = _estimate_private_day(csv_km, weekday, config)
@@ -361,6 +367,7 @@ def reconcile_month_days(
                     "csv_end_odo": csv_end_odo,
                     "odo_gap_km": gap_km,
                     "csv_trips": csv_trips,
+                    "timeline_info": tl_info,
                     "destination": dest,
                     "biz_destination": "",
                     "append_commute": False,
@@ -376,7 +383,7 @@ def reconcile_month_days(
             )
             continue
 
-        # Fresh estimation from CSV
+        # Fresh estimation from CSV + Timeline
         if csv_km == 0:
             rows.append(
                 {
@@ -390,6 +397,7 @@ def reconcile_month_days(
                     "csv_end_odo": csv_end_odo,
                     "odo_gap_km": 0,
                     "csv_trips": [],
+                    "timeline_info": tl_info,
                     "destination": "",
                     "biz_destination": "",
                     "append_commute": False,
@@ -404,31 +412,99 @@ def reconcile_month_days(
                 }
             )
         else:
-            dest, st, suggestions = _estimate_private_day(csv_km, weekday, config)
-            rows.append(
-                {
-                    "date": date_str,
-                    "day": day_num,
-                    "weekday": weekday,
-                    "weekday_label": CZECH_WEEKDAYS[weekday],
-                    "is_weekend": weekday >= 5,
-                    "csv_km": csv_km,
-                    "csv_start_odo": csv_start_odo,
-                    "csv_end_odo": csv_end_odo,
-                    "odo_gap_km": gap_km,
-                    "csv_trips": csv_trips,
-                    "destination": dest,
-                    "biz_destination": "",
-                    "append_commute": False,
-                    "km_city": 0,
-                    "km_other": 0,
-                    "km_private": csv_km,
-                    "reason": "",
-                    "project": "",
-                    "status": st,
-                    "locked": False,
-                    "suggestions": suggestions,
-                }
-            )
+            ignore_tl_biz = bool(prev and prev.get("ignore_timeline_biz")) and not force_reestimate
+            tl_biz = None if ignore_tl_biz else (tl_info or {}).get("detected_business_route")
+            if tl_biz:
+                km_city = int(tl_biz.get("km_city", 0) or 0)
+                km_other = int(tl_biz.get("km_other", 0) or 0)
+                biz_total = km_city + km_other
+                km_private = max(0, csv_km - biz_total)
+                append_commute = bool(tl_biz.get("append_commute", False))
+                base_biz_dest = tl_biz.get("destination", "")
+                dest = _format_business_destination(base_biz_dest, km_private, append_commute)
+                st = "warning" if biz_total > csv_km else "review"
+                _, suggestions = _build_suggestions(csv_km, config, include_business=True)
+                rows.append(
+                    {
+                        "date": date_str,
+                        "day": day_num,
+                        "weekday": weekday,
+                        "weekday_label": CZECH_WEEKDAYS[weekday],
+                        "is_weekend": weekday >= 5,
+                        "csv_km": csv_km,
+                        "csv_start_odo": csv_start_odo,
+                        "csv_end_odo": csv_end_odo,
+                        "odo_gap_km": gap_km,
+                        "csv_trips": csv_trips,
+                        "timeline_info": tl_info,
+                        "destination": dest,
+                        "biz_destination": base_biz_dest,
+                        "append_commute": append_commute,
+                        "km_city": km_city,
+                        "km_other": km_other,
+                        "km_private": km_private,
+                        "reason": tl_biz.get("reason", ""),
+                        "project": tl_biz.get("project", ""),
+                        "status": st,
+                        "locked": False,
+                        "suggestions": suggestions,
+                    }
+                )
+            elif tl_info and tl_info.get("detected_private_dest"):
+                _, suggestions = _build_suggestions(csv_km, config, include_business=True)
+                rows.append(
+                    {
+                        "date": date_str,
+                        "day": day_num,
+                        "weekday": weekday,
+                        "weekday_label": CZECH_WEEKDAYS[weekday],
+                        "is_weekend": weekday >= 5,
+                        "csv_km": csv_km,
+                        "csv_start_odo": csv_start_odo,
+                        "csv_end_odo": csv_end_odo,
+                        "odo_gap_km": gap_km,
+                        "csv_trips": csv_trips,
+                        "timeline_info": tl_info,
+                        "destination": tl_info["detected_private_dest"],
+                        "biz_destination": "",
+                        "append_commute": False,
+                        "km_city": 0,
+                        "km_other": 0,
+                        "km_private": csv_km,
+                        "reason": "",
+                        "project": "",
+                        "status": tl_info.get("suggested_status") or "review",
+                        "locked": False,
+                        "suggestions": suggestions,
+                    }
+                )
+            else:
+                dest, st, suggestions = _estimate_private_day(csv_km, weekday, config)
+                rows.append(
+                    {
+                        "date": date_str,
+                        "day": day_num,
+                        "weekday": weekday,
+                        "weekday_label": CZECH_WEEKDAYS[weekday],
+                        "is_weekend": weekday >= 5,
+                        "csv_km": csv_km,
+                        "csv_start_odo": csv_start_odo,
+                        "csv_end_odo": csv_end_odo,
+                        "odo_gap_km": gap_km,
+                        "csv_trips": csv_trips,
+                        "timeline_info": tl_info,
+                        "destination": dest,
+                        "biz_destination": "",
+                        "append_commute": False,
+                        "km_city": 0,
+                        "km_other": 0,
+                        "km_private": csv_km,
+                        "reason": "",
+                        "project": "",
+                        "status": st,
+                        "locked": False,
+                        "suggestions": suggestions,
+                    }
+                )
 
     return rows
